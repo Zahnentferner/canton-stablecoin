@@ -3,3 +3,4 @@ packages:
   - ./simple-token-test
   - ./stablecoin
   - ./stablecoin-test
+  - ./stablecoin-backed

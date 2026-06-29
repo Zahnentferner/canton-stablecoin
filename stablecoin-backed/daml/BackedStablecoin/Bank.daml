@@ -1,0 +1,156 @@
+-- | Djed-like stablecoin system.
+-- The bank keeps a reserve that backs the stablecoins in circulation.
+-- Users can redeem their stablecoins for an 
+-- equivalent amount of reserve assets at any moment.
+-- Users can mint stablecoins by depositing an equivalent amount of reserve assets, 
+-- as long as the reserve ratio remains greater than the minimum threshold.
+-- Equity coins tokenize the reserve surplus. Users can mint and redeem equity coins as well.
+module BackedStablecoin.Bank where
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1
+
+import SimpleToken.Holding (SimpleHolding(..))
+import Stablecoin.Oracle (PriceOracle)
+
+-- | A Bank that issues reserve-backed stablecoins.
+template Bank
+  with
+    admin : Party
+    reserveInstrumentId : InstrumentId -- TODO: replace this by a list of holdings?
+    stablecoinInstrumentId : InstrumentId
+    equitycoinInstrumentId : InstrumentId
+    reserve : Decimal
+    stablecoinSupply: Decimal
+    equitycoinSupply: Decimal
+    minReserveRatio: Decimal
+    -- TODO: add a minting/redemption fee to protect against oracle delays and manipulations 
+    --       and to provide revenue for equity coin holders.
+  where
+    signatory admin
+    ensure minReserveRatio > 1.0
+
+    -- | Users mint stablecoins by depositing an equivalent amount of reserve assets
+    choice MintStablecoin : (ContractId Bank, ContractId SimpleHolding)
+      with
+        reserveHoldingCids : [ContractId Holding]
+        minter : Party
+        oracleCid : ContractId PriceOracle -- TODO: use contract keys instead
+      controller minter
+      do
+        oracle <- fetch oracleCid -- TODO: use contract keys instead
+        assertMsg "Oracle admin mismatch" (oracle.admin == admin)
+        assertMsg "Oracle collateralInstrumentId mismatch"
+          (oracle.collateralInstrumentId == reserveInstrumentId)
+        depositAmount <- archiveAndSum admin minter reserveInstrumentId reserveHoldingCids
+        let mintAmount = depositAmount * oracle.price
+        let newStablecoinSupply = stablecoinSupply + mintAmount
+        let newReserve = reserve + depositAmount
+        let newReserveRatio = (reserveRatio newReserve newStablecoinSupply oracle.price)
+        assertMsg "Reserve ratio would drop below minimum"
+          (newReserveRatio >= minReserveRatio)
+        vaultCid <- create this with
+          reserve = newReserve
+          stablecoinSupply = newStablecoinSupply
+        stablecoinCid <- create SimpleHolding with
+          admin
+          owner = minter
+          instrumentId = stablecoinInstrumentId
+          amount = mintAmount
+          meta = emptyMetadata
+        pure (vaultCid, stablecoinCid)
+
+    -- | Users redeem stablecoins and withdraw an equivalent amount of reserve assets
+    choice RedeemStablecoins : (ContractId Bank, ContractId SimpleHolding)
+      with
+        stablecoinHoldingCids : [ContractId Holding]
+        redeemer : Party
+        oracleCid : ContractId PriceOracle -- todo: use contract keys instead
+      controller redeemer
+      do
+        oracle <- fetch oracleCid -- TODO: use contract keys instead
+        assertMsg "Oracle admin mismatch" (oracle.admin == admin)
+        assertMsg "Oracle collateralInstrumentId mismatch"
+          (oracle.collateralInstrumentId == reserveInstrumentId)
+        redemptionAmount <- archiveAndSum admin redeemer stablecoinInstrumentId stablecoinHoldingCids
+        let withdrawalAmount = redemptionAmount / oracle.price
+        let newStablecoinSupply = stablecoinSupply - redemptionAmount
+        let newReserve = reserve - withdrawalAmount
+        vaultCid <- create this with
+          reserve = newReserve
+          stablecoinSupply = newStablecoinSupply
+        reserveCid <- create SimpleHolding with
+          admin
+          owner = redeemer
+          instrumentId = reserveInstrumentId
+          amount = withdrawalAmount
+          meta = emptyMetadata
+        pure (vaultCid, reserveCid)
+
+-- TODO: Implement choices to mint and redeem equity coins
+
+-- | Pure functions to calculate reserve ratio, debt, equity and prices.
+------------------------------------------------------------------------
+
+-- | Calculate reserve ratio.
+-- ratio = reserve / debt
+reserveRatio : Decimal -> Decimal -> Decimal -> Decimal
+reserveRatio reserve stablecoinSupply price =
+  if stablecoinSupply == 0.0 then 999999.0
+  else reserve / (debt stablecoinSupply price)
+
+-- | Calculate bank's liabilities
+-- debt = stablecoinSupply / price
+debt : Decimal -> Decimal -> Decimal
+debt stablecoinSupply price = stablecoinSupply / price
+
+-- | Calculate bank's equity
+-- equity = reserve - debt
+equity : Decimal -> Decimal -> Decimal -> Decimal
+equity reserve stablecoinSupply price = 
+  reserve - (debt stablecoinSupply price)
+
+-- | Calculate the price of an equity coin.
+-- Price is denominated in reserve asset units per unit of equity coin
+-- E.g., price = 42 means 1 equity coin = 42 reserve asset units
+equitycoinPrice: Decimal -> Decimal -> Decimal -> Decimal -> Decimal
+equitycoinPrice reserve stablecoinSupply equitycoinSupply price =
+  (equity reserve stablecoinSupply price) / equitycoinSupply
+-- TODO: deal with the case when the equity is zero. The equityCoin price shouldn't be zero, 
+-- because this would allow users to mint an infinite amount of equity coins.
+
+-- TODO: add a stablecoinPrice function to handle the case when the stablecoin has depegged.
+
+-- Helper functions
+-------------------
+
+-- TODO: This function occurs here, in Stablecoin/Vault.daml and SimpleToken/Rules.daml as well. 
+-- This is code duplication that could be resolved by extracting this function to a separate module 
+-- and importing it in the three places that need it.
+
+-- | Archive input holdings and sum their amounts.
+-- Validates: owner match, instrumentId match, no unexpired locks.
+archiveAndSum : Party -> Party -> InstrumentId -> [ContractId Holding] -> Update Decimal
+archiveAndSum expectedAdmin expectedOwner expectedInstrumentId holdingCids = do
+  amounts <- forA holdingCids $ \holdingCid -> do
+    holdingI <- fetch holdingCid
+    let hv = view holdingI
+    assertMsg "Input holding owner does not match expected owner"
+      (hv.owner == expectedOwner)
+    assertMsg "Input holding instrumentId does not match expected"
+      (hv.instrumentId == expectedInstrumentId)
+    assertMsg "Input holding admin does not match expected"
+      (hv.instrumentId.admin == expectedAdmin)
+    case hv.lock of
+      None -> pure ()
+      Some lock -> do
+        now <- getTime
+        let lockExpired = case lock.expiresAt of
+              None -> False
+              Some t -> now >= t
+        assertMsg "Cannot use holding with unexpired lock"
+          lockExpired
+    archive holdingCid
+    pure hv.amount
+  pure (sum amounts)
+
